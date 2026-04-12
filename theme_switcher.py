@@ -7,6 +7,7 @@ Windows主题自动切换工具 - GUI版本
 
 import os
 import sys
+import threading
 import subprocess
 import json
 import tkinter as tk
@@ -20,6 +21,7 @@ from ctypes import wintypes
 class ThemeSwitcher:
     def __init__(self, root):
         self.root = root
+        self._tray_icon = None
         self.root.title("Windows主题自动切换工具")
         self.root.geometry("500x520")
         self.root.resizable(False, False)
@@ -49,7 +51,9 @@ class ThemeSwitcher:
         # 如果启用了"设定时间后登入仍然修改"，检查并切换主题
         if self.config.get("apply_after_login", True):
             self.check_and_apply_theme()
-        
+
+        self._init_tray()
+
     def load_config(self):
         """加载配置文件"""
         default_config = {
@@ -58,7 +62,8 @@ class ThemeSwitcher:
             "task_dark": "启用深色模式",
             "task_light": "启用浅色模式",
             "start_when_available": True,  # 错过时间后启动时立即切换
-            "apply_after_login": True  # 设定时间后登入仍然修改
+            "apply_after_login": True,  # 设定时间后登入仍然修改
+            "close_to_tray": True,  # 点右上角关闭时隐藏到托盘；最小化仍留在任务栏
         }
         
         if os.path.exists(self.config_file):
@@ -108,20 +113,27 @@ class ThemeSwitcher:
         except Exception as e:
             messagebox.showerror("错误", f"创建注册表文件失败: {e}")
         
-        # 创建批处理文件
-        dark_bat_content = f'@echo off\nreg import "{self.dark_reg_file}"\n'
-        light_bat_content = f'@echo off\nreg import "{self.light_reg_file}"\n'
+        # 创建批处理文件 - 调用Python脚本执行切换（含刷新任务栏）
+        python_exe = sys.executable if getattr(sys, 'frozen', False) else "python"
+        script_path = os.path.join(self.app_dir, 'theme_switcher.py') if not getattr(sys, 'frozen', False) else sys.executable
+
+        if getattr(sys, 'frozen', False):
+            dark_bat_content = f'@echo off\n"{python_exe}" --apply-dark\n'
+            light_bat_content = f'@echo off\n"{python_exe}" --apply-light\n'
+        else:
+            dark_bat_content = f'@echo off\n"{python_exe}" "{script_path}" --apply-dark\n'
+            light_bat_content = f'@echo off\n"{python_exe}" "{script_path}" --apply-light\n'
         
         # 创建登录时检查并切换的批处理文件
-        check_bat_content = f'''@echo off
-REM 检查当前时间并应用相应主题
-python "{os.path.join(self.app_dir, 'theme_switcher.py')}" --check-only
-'''
-        # 如果打包成exe，使用exe文件
         if getattr(sys, 'frozen', False):
             check_bat_content = f'''@echo off
 REM 检查当前时间并应用相应主题
 "{sys.executable}" --check-only
+'''
+        else:
+            check_bat_content = f'''@echo off
+REM 检查当前时间并应用相应主题
+"{python_exe}" "{script_path}" --check-only
 '''
         
         try:
@@ -225,7 +237,7 @@ REM 检查当前时间并应用相应主题
         """显示更多选项窗口"""
         more_window = tk.Toplevel(self.root)
         more_window.title("更多选项")
-        more_window.geometry("400x320")
+        more_window.geometry("400x420")
         more_window.resizable(False, False)
         more_window.transient(self.root)
         more_window.grab_set()  # 模态窗口
@@ -292,7 +304,27 @@ REM 检查当前时间并应用相应主题
             justify=tk.LEFT,
             wraplength=350
         )
-        help_label2.pack(anchor=tk.W, pady=(0, 15))
+        help_label2.pack(anchor=tk.W, pady=(0, 12))
+
+        # 关闭窗口行为（托盘）
+        self.close_to_tray_var = tk.BooleanVar(
+            value=self.config.get("close_to_tray", True)
+        )
+        checkbox3 = ttk.Checkbutton(
+            options_frame,
+            text="点右上角关闭时隐藏到系统托盘",
+            variable=self.close_to_tray_var,
+        )
+        checkbox3.pack(anchor=tk.W, pady=3)
+        help_label3 = tk.Label(
+            options_frame,
+            text="取消勾选则点关闭直接退出。最小化与系统自带行为一致，窗口仍在任务栏。",
+            font=("微软雅黑", 9),
+            foreground="gray",
+            justify=tk.LEFT,
+            wraplength=350,
+        )
+        help_label3.pack(anchor=tk.W, pady=(0, 15))
         
         # 按钮区域
         button_frame = ttk.Frame(more_window)
@@ -301,9 +333,14 @@ REM 检查当前时间并应用相应主题
         def save_and_close():
             self.config["start_when_available"] = self.start_when_available_var.get()
             self.config["apply_after_login"] = self.apply_after_login_var.get()
+            self.config["close_to_tray"] = self.close_to_tray_var.get()
             self.save_config()
             more_window.destroy()
-            messagebox.showinfo("成功", "设置已保存！\n请点击'应用设置'按钮使设置生效。")
+            messagebox.showinfo(
+                "成功",
+                "设置已保存！\n"
+                "关闭/托盘相关已立即生效；若修改了上面的定时选项，请在主界面点击「应用设置」。",
+            )
         
         ttk.Button(
             button_frame,
@@ -322,6 +359,9 @@ REM 检查当前时间并应用相应主题
     def validate_time(self, time_str):
         """验证时间格式"""
         try:
+            # 支持 24:00 表示午夜
+            if time_str.strip() == "24:00":
+                return True
             datetime.strptime(time_str, "%H:%M")
             return True
         except:
@@ -373,6 +413,9 @@ REM 检查当前时间并应用相应主题
     
     def create_task(self, task_name, bat_file, time_str):
         """创建计划任务"""
+        # 24:00 转为 00:00 供 schtasks 使用
+        if time_str.strip() == "24:00":
+            time_str = "00:00"
         hour, minute = time_str.split(":")
         cmd = [
             "schtasks", "/create",
@@ -533,6 +576,12 @@ Register-ScheduledTask -TaskName "{task_name}" -Action $action -Trigger $trigger
             dark_time_str = self.config.get("dark_time", "19:00")
             light_time_str = self.config.get("light_time", "07:00")
             
+            # 24:00 等同于 00:00
+            if dark_time_str.strip() == "24:00":
+                dark_time_str = "00:00"
+            if light_time_str.strip() == "24:00":
+                light_time_str = "00:00"
+            
             dark_time = datetime.strptime(dark_time_str, "%H:%M").time()
             light_time = datetime.strptime(light_time_str, "%H:%M").time()
             
@@ -653,30 +702,199 @@ Register-ScheduledTask -TaskName "{task_name}" -Action $action -Trigger $trigger
         except Exception as e:
             messagebox.showerror("错误", f"刷新失败: {e}")
 
+    def _make_tray_image(self, image_mod, draw_mod):
+        size = 64
+        img = image_mod.new("RGBA", (size, size), (0, 0, 0, 0))
+        draw = draw_mod.Draw(img)
+        margin = 6
+        try:
+            draw.rounded_rectangle(
+                (margin, margin, size - margin, size - margin),
+                radius=12,
+                fill=(52, 120, 219, 255),
+            )
+        except Exception:
+            draw.ellipse(
+                (margin, margin, size - margin, size - margin),
+                fill=(52, 120, 219, 255),
+            )
+        return img
+
+    def _init_tray(self):
+        try:
+            import pystray
+            from PIL import Image, ImageDraw
+        except ImportError:
+            self._tray_icon = None
+            return
+
+        self.root.protocol("WM_DELETE_WINDOW", self._on_user_close_window)
+
+        tray_image = self._make_tray_image(Image, ImageDraw)
+        menu = pystray.Menu(
+            pystray.MenuItem("显示主窗口", self._tray_menu_show, default=True),
+            pystray.MenuItem("退出", self._tray_menu_exit),
+        )
+        self._tray_icon = pystray.Icon(
+            "ThemeSwitcher",
+            tray_image,
+            "Windows主题自动切换",
+            menu,
+        )
+        self._tray_icon.visible = False
+        threading.Thread(target=self._tray_icon.run, daemon=True).start()
+
+    def _on_user_close_window(self):
+        """处理用户点击窗口关闭按钮"""
+        if self._tray_icon is not None and self.config.get("close_to_tray", True):
+            # 隐藏到托盘
+            self._hide_to_tray()
+            return
+        # 如果不启用托盘功能，直接退出
+        self._stop_tray_icon_safe()
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
+
+    def _stop_tray_icon_safe(self):
+        tid = self._tray_icon
+        if tid is None:
+            return
+        try:
+            tid.stop()
+        except Exception:
+            pass
+        self._tray_icon = None
+
+    def _hide_to_tray(self):
+        if self._tray_icon is None:
+            return
+        try:
+            self._tray_icon.visible = True
+        except Exception:
+            pass
+        try:
+            self.root.withdraw()
+        except tk.TclError:
+            pass
+
+    def _show_from_tray(self):
+        if self._tray_icon is not None:
+            try:
+                self._tray_icon.visible = False
+            except Exception:
+                pass
+        try:
+            self.root.deiconify()
+            self.root.state("normal")
+            self.root.lift()
+            self.root.after_idle(lambda: self._safe_focus_main())
+        except tk.TclError:
+            pass
+
+    def _safe_focus_main(self):
+        try:
+            self.root.focus_force()
+        except tk.TclError:
+            pass
+
+    def _tray_menu_show(self, icon, item):
+        self.root.after(0, self._show_from_tray)
+
+    def _tray_menu_exit(self, icon, item):
+        def quit_all():
+            try:
+                icon.stop()
+            except Exception:
+                pass
+            self._tray_icon = None
+            try:
+                self.root.destroy()
+            except tk.TclError:
+                pass
+
+        self.root.after(0, quit_all)
+
+
+def apply_theme_standalone(mode):
+    """独立模式应用主题（不需要GUI）"""
+    app_dir = os.path.dirname(os.path.abspath(__file__)) if not getattr(sys, 'frozen', False) else os.path.dirname(sys.executable)
+    dark_reg_file = os.path.join(app_dir, "EnableDarkMode.reg")
+    light_reg_file = os.path.join(app_dir, "EnableLightMode.reg")
+    reg_file = dark_reg_file if mode == "dark" else light_reg_file
+    
+    try:
+        # 写入注册表
+        subprocess.run(
+            ["reg", "import", reg_file],
+            check=False,
+            capture_output=True
+        )
+        # 刷新任务栏通知
+        HWND_BROADCAST = 0xFFFF
+        WM_SETTINGCHANGE = 0x001A
+        SMTO_ABORTIFHUNG = 0x0002
+        ctypes.windll.user32.SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            0,
+            ctypes.c_wchar_p("ImmersiveColorSet"),
+            SMTO_ABORTIFHUNG,
+            1000,
+            None
+        )
+    except:
+        pass
+
 
 def main():
-    # 检查是否是仅检查模式（命令行参数 --check-only）
-    if len(sys.argv) > 1 and sys.argv[1] == "--check-only":
-        # 仅检查并切换主题，不显示GUI
-        app_dir = os.path.dirname(os.path.abspath(__file__)) if not getattr(sys, 'frozen', False) else os.path.dirname(sys.executable)
-        config_file = os.path.join(app_dir, "config.json")
+    # 命令行模式处理
+    if len(sys.argv) > 1:
+        arg = sys.argv[1]
         
-        if os.path.exists(config_file):
-            try:
-                with open(config_file, 'r', encoding='utf-8') as f:
-                    config = json.load(f)
-                
-                if config.get("apply_after_login", True):
-                    # 创建临时应用实例来执行检查
-                    root = tk.Tk()
-                    root.withdraw()  # 隐藏窗口
-                    app = ThemeSwitcher(root)
-                    app.check_and_apply_theme()
-                    root.quit()
-                    root.destroy()
-            except:
-                pass
-        return
+        # 直接应用深色模式
+        if arg == "--apply-dark":
+            apply_theme_standalone("dark")
+            return
+        
+        # 直接应用浅色模式
+        if arg == "--apply-light":
+            apply_theme_standalone("light")
+            return
+        
+        # 检查当前时间并应用对应主题
+        if arg == "--check-only":
+            app_dir = os.path.dirname(os.path.abspath(__file__)) if not getattr(sys, 'frozen', False) else os.path.dirname(sys.executable)
+            config_file = os.path.join(app_dir, "config.json")
+            
+            if os.path.exists(config_file):
+                try:
+                    with open(config_file, 'r', encoding='utf-8') as f:
+                        config = json.load(f)
+                    
+                    if config.get("apply_after_login", True):
+                        now = datetime.now()
+                        current_time = now.time()
+                        dark_time_str = config.get("dark_time", "19:00")
+                        light_time_str = config.get("light_time", "07:00")
+                        # 24:00 等同于 00:00
+                        if dark_time_str.strip() == "24:00":
+                            dark_time_str = "00:00"
+                        if light_time_str.strip() == "24:00":
+                            light_time_str = "00:00"
+                        dark_time = datetime.strptime(dark_time_str, "%H:%M").time()
+                        light_time = datetime.strptime(light_time_str, "%H:%M").time()
+                        
+                        if light_time < dark_time:
+                            should_be_light = light_time <= current_time < dark_time
+                        else:
+                            should_be_light = not (dark_time <= current_time < light_time)
+                        
+                        apply_theme_standalone("light" if should_be_light else "dark")
+                except:
+                    pass
+            return
     
     # 正常GUI模式
     root = tk.Tk()
